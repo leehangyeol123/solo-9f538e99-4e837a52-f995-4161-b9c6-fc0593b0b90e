@@ -90,18 +90,37 @@ def report_content_hash(process_start_id: str, frames: Sequence[int]) -> str:
     )
 
 
-def map_payload_hash(process_start_id: str, revision: int, modules: Iterable[dict]) -> str:
-    """装载表内容指纹：进程启动标识 + 修订号 + 规范化后的模块清单。"""
-    normalized_modules = [
+def canonicalize_modules(modules: Iterable[dict]) -> List[dict]:
+    """把装载表模块清单规范化为与提交顺序无关的规范序列。
+
+    采集器补发同一修订时，模块条目可能只是换了先后顺序；模块装载区间互不重叠，
+    顺序本身不承载语义。这里把每个模块的字段统一规范化（Build ID 小写、
+    地址转 int、name 空值归一）后，按模块的 canonical JSON 全键排序，
+    使“同内容、仅换序”的两次提交得到完全相同的模块序列与 payload_hash；
+    而增删模块或改动任一字段仍会产生不同序列，继续按冲突处理。
+    """
+    normalized = [
         {
             "name": m.get("name") or None,
             "build_id": normalize_build_id(m["build_id"]),
-            "base": int(m["base"]),
-            "start": int(m["start"]),
-            "end": int(m["end"]),
+            "base": parse_address(m["base"]),
+            "start": parse_address(m["start"]),
+            "end": parse_address(m["end"]),
         }
         for m in modules
     ]
+    normalized.sort(key=canonical_json)
+    return normalized
+
+
+def map_payload_hash(process_start_id: str, revision: int, modules: Iterable[dict]) -> str:
+    """装载表内容指纹：进程启动标识 + 修订号 + 规范化后的模块清单。
+
+    模块先经 :func:`canonicalize_modules` 排序归一，因此同一修订仅模块
+    顺序不同的补发得到相同指纹（幂等 duplicate）；字段或模块集合不同则
+    指纹不同（map_revision_conflict）。
+    """
+    normalized_modules = canonicalize_modules(modules)
     return sha256_hex(
         canonical_json(
             {
@@ -111,3 +130,13 @@ def map_payload_hash(process_start_id: str, revision: int, modules: Iterable[dic
             }
         )
     )
+
+
+def same_map_modules(stored: Iterable[dict], submitted: Iterable[dict]) -> bool:
+    """语义比较两份模块清单是否相同（与各自的条目顺序无关）。
+
+    用于兼容修复前已落库的旧数据：旧行的 payload_hash 按原始顺序计算，
+    换序补发时哈希不相等，需再按规范化后的模块内容判定一次，
+    避免把同内容补发误判为 ``map_revision_conflict``。
+    """
+    return canonicalize_modules(stored) == canonicalize_modules(submitted)

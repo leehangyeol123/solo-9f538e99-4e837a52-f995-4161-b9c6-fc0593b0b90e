@@ -5,7 +5,7 @@ from typing import Any, List, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .addressing import parse_address, parse_frames
+from .addressing import canonicalize_modules, parse_address, parse_frames
 
 # 地址允许 JSON 整数，或带/不带 0x 的字符串（字符串按十六进制还是十进制由 0x 前缀决定）。
 AddressInput = Union[int, str]
@@ -114,4 +114,6 @@ class MapCreate(BaseModel):
         return self
 
     def normalized_modules(self) -> List[dict]:
-        return [m.normalized() for m in self.modules]
+        # 规范化为与提交顺序无关的规范序列：同内容仅换序的补发得到相同结果，
+        # 同时保证落库的 modules_json 顺序稳定（按模块 canonical JSON 排序）。
+        return canonicalize_modules(m.normalized() for m in self.modules)

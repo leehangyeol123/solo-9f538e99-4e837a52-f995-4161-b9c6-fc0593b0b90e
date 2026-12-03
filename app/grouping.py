@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .addressing import canonical_json, format_address, normalize_build_id, sha256_hex
+from .addressing import canonical_json, format_address, normalize_build_id, parse_address, sha256_hex
 
 # 无法定位的原因码
 REASON_NO_TABLE = "no_load_table"
@@ -36,12 +36,13 @@ class Module:
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "Module":
+        # 地址统一走 parse_address：兼容历史行里可能以十六进制字符串存储的形态。
         return cls(
             name=row.get("name"),
             build_id=normalize_build_id(row["build_id"]),
-            base=int(row["base"]),
-            start=int(row["start"]),
-            end=int(row["end"]),
+            base=parse_address(row["base"]),
+            start=parse_address(row["start"]),
+            end=parse_address(row["end"]),
         )
 
     def contains(self, address: int) -> bool:
@@ -268,12 +269,16 @@ def state_fingerprint(reports: Sequence[Mapping[str, Any]], tables: Mapping[str,
     """状态指纹：报告内容哈希 + 各进程当前表修订/内容哈希的规范化摘要。
 
     同一状态下重复查询指纹不变；补交/更正产生新修订后指纹变化。
+    模块项先排序再摘要，使指纹与模块条目顺序无关（与 payload_hash 的
+    规范化口径一致，兼容修复前按原始顺序落库的旧数据）。
     """
     report_part = sorted(
         (r["report_id"], r.get("content_hash", "")) for r in reports
     )
     table_part = sorted(
-        (pid, t.revision, sha256_hex(canonical_json([[m.build_id, m.base, m.start, m.end, m.name] for m in t.modules])))
+        (pid, t.revision, sha256_hex(canonical_json(
+            sorted([m.build_id, m.base, m.start, m.end, m.name] for m in t.modules)
+        )))
         for pid, t in tables.items()
     )
     return sha256_hex(canonical_json({"reports": report_part, "tables": table_part}))[:16]

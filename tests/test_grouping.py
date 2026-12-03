@@ -9,13 +9,22 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.addressing import parse_address, parse_frames, report_content_hash  # noqa: E402
+from app.addressing import (  # noqa: E402
+    canonical_json,
+    canonicalize_modules,
+    map_payload_hash,
+    parse_address,
+    parse_frames,
+    report_content_hash,
+    same_map_modules,
+)
 from app.grouping import (  # noqa: E402
     LoadTable,
     build_groups,
     group_id_for,
     resolve_report,
     signature_key,
+    state_fingerprint,
 )
 
 BUILD_A = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
@@ -181,6 +190,103 @@ class GroupingTests(unittest.TestCase):
         h1 = report_content_hash("P1", [0x555555554123, 0x7F0000001234])
         h2 = report_content_hash("P1", parse_frames(["0x555555554123", "0x7f0000001234"]))
         self.assertEqual(h1, h2)
+
+
+class MapModuleCanonicalizationTests(unittest.TestCase):
+    """装载表模块清单规范化：补发仅换序应幂等，改内容仍可区分。"""
+
+    def _modules(self):
+        return [
+            {"name": "app", "build_id": BUILD_A, "base": 0x555555554000,
+             "start": 0x555555554000, "end": 0x555555558000},
+            {"name": "libc.so.6", "build_id": BUILD_LIBC, "base": 0x7F0000000000,
+             "start": 0x7F0000000000, "end": 0x7F0000029000},
+        ]
+
+    def test_reorder_produces_identical_canonical_form_and_hash(self):
+        modules = self._modules()
+        canonical_a = canonicalize_modules(modules)
+        canonical_b = canonicalize_modules(list(reversed(modules)))
+        self.assertEqual(canonical_a, canonical_b)
+        h1 = map_payload_hash("P1", 1, modules)
+        h2 = map_payload_hash("P1", 1, list(reversed(modules)))
+        self.assertEqual(h1, h2)
+
+    def test_canonical_form_is_sorted_and_deterministic(self):
+        modules = self._modules()
+        twice = [canonicalize_modules(modules), canonicalize_modules(list(reversed(modules)))]
+        self.assertEqual(twice[0], twice[1])
+        # 排序键是模块自身的 canonical JSON，输出顺序确定且与提交顺序无关
+        keys = [canonical_json(m) for m in twice[0]]
+        self.assertEqual(keys, sorted(keys))
+
+    def test_build_id_case_and_address_form_normalized(self):
+        modules = self._modules()
+        alt = [
+            dict(m, build_id=m["build_id"].upper(),
+                 base=hex(m["base"]), start=hex(m["start"]), end=hex(m["end"]))
+            if m["name"] == "app" else m for m in reversed(modules)
+        ]
+        self.assertEqual(canonicalize_modules(modules), canonicalize_modules(alt))
+        self.assertEqual(map_payload_hash("P1", 1, modules),
+                         map_payload_hash("P1", 1, alt))
+
+    def test_field_change_and_module_add_drop_still_distinguishable(self):
+        modules = self._modules()
+        changed = [dict(modules[0], end=0x555555559000), modules[1]]
+        self.assertNotEqual(map_payload_hash("P1", 1, modules),
+                            map_payload_hash("P1", 1, changed))
+        dropped = [modules[0]]
+        self.assertNotEqual(map_payload_hash("P1", 1, modules),
+                            map_payload_hash("P1", 1, dropped))
+        added = modules + [{"name": "extra", "build_id": BUILD_B, "base": 0x600000000000,
+                            "start": 0x600000000000, "end": 0x600000003000}]
+        self.assertNotEqual(map_payload_hash("P1", 1, modules),
+                            map_payload_hash("P1", 1, added))
+
+    def test_same_map_modules_order_insensitive_and_content_sensitive(self):
+        modules = self._modules()
+        self.assertTrue(same_map_modules(modules, list(reversed(modules))))
+        # 模拟旧数据：地址以十六进制字符串存储，顺序不同，仍应判为同内容
+        legacy = [
+            {"name": "libc.so.6", "build_id": BUILD_LIBC.upper(),
+             "base": "0x7f0000000000", "start": "0x7f0000000000", "end": "0x7f0000029000"},
+            {"name": "app", "build_id": BUILD_A,
+             "base": "0x555555554000", "start": "0x555555554000", "end": "0x555555558000"},
+        ]
+        self.assertTrue(same_map_modules(modules, legacy))
+        changed = [dict(modules[0], base=0x555555555000, start=0x555555555000), modules[1]]
+        self.assertFalse(same_map_modules(modules, changed))
+        self.assertFalse(same_map_modules(modules, [modules[0]]))
+
+    def test_state_fingerprint_independent_of_module_order(self):
+        reports = [{"report_id": "R1", "process_start_id": "P1",
+                    "frames": [0x555555554123], "content_hash": "h1"}]
+        t1 = LoadTable.from_payload("P1", 1, self._modules())
+        t2 = LoadTable.from_payload("P1", 1, list(reversed(self._modules())))
+        self.assertEqual(state_fingerprint(reports, {"P1": t1}),
+                         state_fingerprint(reports, {"P1": t2}))
+        # 内容真的变了（区间 end 改变）指纹应不同
+        changed = [dict(self._modules()[0], end=0x555555559000), self._modules()[1]]
+        t3 = LoadTable.from_payload("P1", 1, changed)
+        self.assertNotEqual(state_fingerprint(reports, {"P1": t1}),
+                            state_fingerprint(reports, {"P1": t3}))
+
+    def test_load_table_accepts_hex_string_addresses_legacy_rows(self):
+        # 修复前的历史行可能把地址存成十六进制字符串；读取路径不得 500。
+        legacy = [
+            {"name": "app", "build_id": BUILD_A.upper(),
+             "base": "0x555555554000", "start": "0x555555554000", "end": "0x555555558000"},
+            {"name": "libc.so.6", "build_id": BUILD_LIBC,
+             "base": "0x7f0000000000", "start": "0x7f0000000000", "end": "0x7f0000029000"},
+        ]
+        table = LoadTable.from_payload("P1", 1, legacy)
+        self.assertEqual(table.modules[0].base, 0x555555554000)
+        self.assertEqual(table.modules[0].build_id, BUILD_A)
+        result = resolve_report(
+            "R1", "P1", [0x555555554123, 0x7F0000001234], {"P1": table})
+        self.assertTrue(result["all_resolved"])
+        self.assertEqual([f["offset"] for f in result["signature"]], [0x123, 0x1234])
 
 
 if __name__ == "__main__":

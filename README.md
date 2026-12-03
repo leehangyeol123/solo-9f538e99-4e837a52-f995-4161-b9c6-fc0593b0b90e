@@ -7,7 +7,7 @@
 
 - 启动方式：Docker Compose（推荐）或本地 uvicorn
 - 演示入口：<http://localhost:8000/docs>（FastAPI 自动生成的 Swagger UI，可直接 Try it out）
-- 自测：`python3 scripts/self_test.py http://127.0.0.1:8000`（纯标准库，48 项断言）
+- 自测：`python3 scripts/self_test.py http://127.0.0.1:8000`（纯标准库，55 项断言）
 
 ---
 
@@ -18,8 +18,8 @@
 | 接收报告号、进程启动标识、栈帧绝对地址 | `POST /api/reports`（`app/models.py`、`app/main.py`） | 地址接受整数或 `0x..` 字符串，统一规范化为 64 位 int；帧顺序保留 |
 | 同号同内容只计一次 | `reports` 表以 `report_id` 为主键 + `content_hash` | 同号同内容重放返回 `200 duplicate`，不新增行、不重复计数 |
 | 内容冲突就退回 | 同上 | 同 `report_id` 但内容指纹不同 → `409 report_content_conflict`，原数据不变 |
-| 装载表凭进程启动标识另行提交，含区间/基址/Build ID/修订号 | `POST /api/maps` → `map_versions` 表 | 每模块校验 `start < end`、`start ≤ base < end`、同表区间不重叠；Build ID 归一化小写 |
-| 迟到的旧表不能覆盖新版 | 修订号单调规则 + 当前表取 `MAX(revision)` | `revision < 当前最大修订` → `409 stale_revision`（带 current/submitted）；同修订号同内容幂等、异内容 `409 map_revision_conflict`；全部版本留痕，查询只用最新版 |
+| 装载表凭进程启动标识另行提交，含区间/基址/Build ID/修订号 | `POST /api/maps` → `map_versions` 表 | 每模块校验 `start < end`、`start ≤ base < end`、同表区间不重叠；Build ID 归一化小写；**模块清单经 `canonicalize_modules` 排序归一，同修订仅换模块顺序的补发按幂等处理** |
+| 迟到的旧表不能覆盖新版 | 修订号单调规则 + 当前表取 `MAX(revision)` | `revision < 当前最大修订` → `409 stale_revision`（带 current/submitted）；同修订号**规范化后同内容**（含仅换序、Build ID 大小写差异）幂等返回 `200 duplicate` 与**原来存下的 payload_hash**，增删模块或改字段仍 `409 map_revision_conflict`；全部版本留痕，查询只用最新版 |
 | 按栈帧顺序比对 Build ID 和模块内偏移 | `app/grouping.py::resolve_report` | 逐帧用 `[start, end)` 找模块，`offset = addr - base`，Build ID 小写；签名为有序 `[(build_id, offset), ...]` |
 | 整串相同的报告归一组 | `build_groups` | 签名 canonical JSON 为键，`group_id = g- + sha256(签名)[:12]`（确定性，跨运行/跨库一致）；**键中不含绝对地址、模块名、进程标识**，因此 ASLR 换基址不影响归组 |
 | 定位不全的单列 | 响应顶层 `unresolved` | 任一帧无法定位即进入单列，给出 `reason`（`no_load_table` / `address_outside_load_interval`）与逐帧 `missing_frames` |
@@ -43,12 +43,12 @@
 │   ├── grouping.py    # 纯归组逻辑（解析/签名/分组/状态指纹），可单测
 │   └── errors.py      # 统一错误信封与 422/409 处理
 ├── scripts/
-│   ├── self_test.py   # 端到端断言自测（纯标准库，48 项，可重复运行）
+│   ├── self_test.py   # 端到端断言自测（纯标准库，55 项，可重复运行）
 │   ├── demo.sh        # curl 手工演示完整场景
 │   └── run_local.sh   # 不用 Docker 时的本地启动脚本
 ├── tests/
 │   ├── __init__.py
-│   └── test_grouping.py  # 8 个单元测试（地址解析/换基址/异构建/移组/顺序）
+│   └── test_grouping.py  # 15 个单元测试（地址解析/换基址/异构建/移组/顺序/模块规范化/旧行兼容）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
@@ -137,7 +137,7 @@ bash scripts/run_local.sh                       # 默认 DB=data/crash_groups.db
 | `GET /api/reports?process_start_id=` | 报告清单（可按进程过滤） |
 | `POST /api/maps` | 提交装载表；201 accepted / 200 duplicate / 409 旧修订或同修订异内容 / 422 |
 | `GET /api/maps` | 各进程当前生效表（`MAX(revision)`） |
-| `GET /api/maps/{process_start_id}?history=true` | 当前表；`history=true` 附带全部修订（倒序） |
+| `GET /api/maps/{process_start_id}?history=true` | 当前表；`history=true` 附带全部修订（倒序）。**current 与 history 在同一 SQLite 只读快照事务内读取，并发提交新版时两者也取自同一份已提交状态，不会出现 current 落后于 history 首项** |
 | `GET /api/groups` | **核心查询**：同一快照状态下的分组、每组报告清单与计数、unresolved、summary、fingerprint |
 | `GET /` | 中文导航页（链接到 /docs、/api/groups 等） |
 | `GET /docs` `/redoc` `/openapi.json` | FastAPI 自带文档 |
@@ -261,6 +261,54 @@ SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 等全部断言
 
 修复后连续多轮自测 48/48；单元测试 8/8。
 
+### 6.4 补发处理与并发查对缺陷修复（2026-12-03）
+
+线上反馈两类问题，复现后定位并修复，端到端自测由 48 项扩到 **55 项**、单元测试由 8 个扩到 **15 个**，全部通过。
+
+**缺陷 1：同一修订仅换模块顺序的补发被误判冲突（采集器收不到装载表回执场景）**
+
+- 现象：采集器未收到回执后重发同一修订，两次提交规范化后模块内容完全相同、只是模块条目顺序不同，
+  `POST /api/maps` 却返回 `409 map_revision_conflict`。
+- 根因：`map_payload_hash` 直接按提交顺序的模块列表计算 canonical JSON，列表顺序不同 → 哈希不同 → 命中冲突分支。
+- 修复：
+  1. 新增 `app/addressing.py::canonicalize_modules`：模块字段统一规范化（Build ID 小写、地址经
+     `parse_address` 转 int、name 空值归一）后，按模块自身 canonical JSON 全键排序，
+     得到与提交顺序无关的规范序列；`map_payload_hash` 与落库 `modules_json` 都基于该序列。
+  2. `MapCreate.normalized_modules()` 返回规范化后的有序模块（新行落库即有序）。
+  3. `POST /api/maps` 查重时先比 payload_hash；哈希不等再用新增的 `same_map_modules`
+     按规范化模块内容语义比较一次——**兼容修复前已落库的旧行**（旧行哈希按原始顺序计算）。
+     判定为同内容时返回 `200 duplicate`，且回执里的 `payload_hash` 始终是**原来存下的值**；
+     增删模块或改动任一区间/基址/Build ID 字段仍返回 `409 map_revision_conflict`，库中不新增行。
+  4. `state_fingerprint` 的模块项改为先排序再摘要，指纹与模块顺序无关，旧数据下也保持稳定。
+- 边界：报告的**帧顺序承载栈语义不做排序**（仍由 `test_frame_order_matters` 守护），仅装载表模块顺序无关。
+
+**缺陷 2：`GET /api/maps/{process_start_id}?history=true` 的 current 有时落后于 history 首项**
+
+- 现象：值班员查对装载表时，若恰好与新版提交并发，响应里 `current.revision` 与 `history[0].revision` 不一致
+  （复现：81 次并发查询出现 3 次 current 落后一版）。
+- 根因：该端点的“取当前行”和“取全部历史”是两条独立 autocommit 语句，各自建立快照，
+  两条语句之间若有写事务提交，就会拼出跨状态的视图。
+- 修复：把两条查询包进同一个显式只读快照事务（复用 `transaction(immediate=False)`，与 `/api/groups` 同口径），
+  current 与 history 取自同一份已提交状态。读事务不持写锁（WAL），查长历史期间写事务仍可正常提交。
+
+**附带加固（复测旧数据时发现）**：`Module.from_row` 原先用 `int(...)` 解析模块地址，
+若历史行把地址存成十六进制字符串会在 `/api/groups` 抛 `ValueError` 变成 500；统一改走 `parse_address`，
+并新增针对字符串地址旧行的回归测试。
+
+**实测结论（2026-12-03，本沙箱 Python 3.11.2 + 与 requirements 同版本依赖）**
+
+- 单元测试 **15/15 通过**；端到端自测 **55/55 通过**，同一持久库连跑三轮全绿（可重复执行）。
+- 换序重发专项：仅换序 → `200 duplicate` 且回执 `payload_hash` 与库内原值一致；
+  改区间长度 / 删模块 / 增模块 → 均 `409 map_revision_conflict`，冲突后库内仍只有原始行。
+- 旧数据兼容：手工写入修复前风格行（模块原始顺序、十六进制字符串地址、旧算法 payload_hash），
+  换序补发仍 `200 duplicate` 且回原 hash、改字段仍 409、不新增行，`/api/groups` 不再 500。
+- 补发旧表后归组不回退：rev2 更正表生效后换序补发已收的 rev1 → duplicate，当前仍是 rev2、
+  报告留在更正后的组内；全新进程 rev2 后补交 rev1 仍 `409 stale_revision`。
+- 并发查对：持续提交 24 个新版期间并发拉长历史，current 与 history 首项 0 次不一致，
+  24 版全部入库、历史倒序完整（写入约 0.16s，读不阻塞写）。
+- `demo.sh` 干净库退出码 0，两个预期 409 正常打印，最终 `summary={5,4,1,groups:2}`、
+  A 组 count=3、B 组 count=1、unresolved 仅剩 `demo-r5`；`/docs` 200。
+
 ---
 
 ## 7. 交付前核对（改动清单）
@@ -309,14 +357,23 @@ Dockerfile docker-compose.yml requirements.txt .dockerignore .gitignore README.m
 - 三大必测场景结论：**换基址**（R1/R2 绝对地址随 ASLR 平移、偏移一致）同组；
   **不同构建**（同偏移、Build ID A/B 不同）异组；**更正移组**（rev1 定位不全 → rev2 后
   R4 进入 A 组，计数 2/1/2 → 3/1/1 分组/未决口径正确）。
+- **2026-12-03 补发/并发修复轮次**：单元测试 15/15、端到端自测 55/55（持久库连跑三轮）；
+  换序重发返回 200 duplicate 与原 payload_hash，改字段/增删模块仍 409；
+  并发查对 current 与 history 首项 0 次不一致且长历史读不阻塞写入；修复前旧风格行兼容通过。
+  详见 6.4 节。
 
 ### 待补项 / 已知限制
 
-1. **Docker 未在本沙箱实跑**：环境无 `docker`/`docker compose` 且无 root，无法执行
-   `docker compose up --build`；compose 文件已做 YAML/字段校验，应用已用与
-   `requirements.txt` 同版本依赖在 Python 3.11 下以相同 uvicorn 命令实测。
+1. **Docker 未在本沙箱实跑**：环境无 `docker`/`docker compose` 二进制且无 root，无法执行
+   `docker compose up --build`；compose 文件已做 YAML/字段校验（端口 8000、命名卷
+   `crash-grouper-data`、健康检查、非 root 均与 Dockerfile 一致），应用已用与
+   `requirements.txt` 同版本依赖（fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.14.4）
+   在 Python 3.11 下以容器相同的 uvicorn 命令实测。
    在有 Docker 的机器上执行 `docker compose up --build` 即可从 `http://localhost:8000/docs` 演示；
    建议 CI 增加 `docker compose up -d --build && python3 scripts/self_test.py http://localhost:8000`。
+   **SQLite 卷可平滑升级**：本次修复不改 schema，旧卷直接挂载即可；修复前写入的旧风格行
+   （模块原始顺序、十六进制字符串地址、旧算法 payload_hash）由 `same_map_modules` 与
+   `parse_address` 兼容路径处理，换序补发与 `/api/groups` 均已用注入旧行的库实测通过。
 2. **/docs 静态资源走公网 CDN**（FastAPI 默认 jsdelivr）；在完全离线的内网演示环境，
    可把 `swagger-ui-dist` 的 `swagger-ui-bundle.js`/`swagger-ui.css` 放入 `app/static/`
    并以 `swagger_js_url/swagger_css_url` 改挂本地 `/static`（当前未内置 vendored 资源）。

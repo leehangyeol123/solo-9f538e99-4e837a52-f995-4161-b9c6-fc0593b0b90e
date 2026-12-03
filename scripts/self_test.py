@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 import uuid
 import urllib.error
@@ -314,6 +315,31 @@ def main() -> int:
     check("P_BASE1 rev1 同内容重放 → 200 duplicate",
           status == 200 and data.get("status") == "duplicate", f"status={status} data={data}")
 
+    # 采集器未收到回执时的补发：仅交换模块条目顺序，规范化后内容相同 → 幂等，
+    # 且必须返回原来存下的 payload_hash（不是本次新算的）。
+    base1_hash_before = initial_maps[0][1]
+    reordered_modules = list(reversed(base1_hash_before["modules"]))
+    status, data = call("POST", "/api/maps", map_body(P_BASE1, 1, reordered_modules))
+    status0, first_map = call("GET", f"/api/maps/{P_BASE1}")
+    stored_hash = first_map["current"]["payload_hash"]
+    check("P_BASE1 rev1 仅换模块顺序补发 → 200 duplicate（顺序已规范化）",
+          status == 200 and data.get("status") == "duplicate"
+          and data.get("payload_hash") == stored_hash,
+          f"status={status} data={data} stored={stored_hash}")
+    check("换序补发回执的 payload_hash 与库中既有记录一致",
+          data.get("payload_hash") == stored_hash and bool(stored_hash),
+          f"receipt={data.get('payload_hash')} stored={stored_hash}")
+    # 大写 Build ID、地址多写法也属于规范化后同内容
+    swapped_case_modules = [
+        dict(m, build_id=m["build_id"].upper()) if isinstance(m.get("build_id"), str) else m
+        for m in reordered_modules
+    ]
+    status, data = call("POST", "/api/maps", map_body(P_BASE1, 1, swapped_case_modules))
+    check("P_BASE1 rev1 Build ID 仅大小写不同补发 → 200 duplicate",
+          status == 200 and data.get("status") == "duplicate"
+          and data.get("payload_hash") == stored_hash,
+          f"status={status} data={data}")
+
     status, data = call("POST", "/api/reports", report_body(
         R1, P_BASE1, [BASE1_APP + APP_OFF + 1, BASE1_LIBC + LIBC_OFF]))
     check("R1 同号但帧内容不同 → 409 report_content_conflict",
@@ -326,6 +352,24 @@ def main() -> int:
     ])
     status, data = call("POST", "/api/maps", conflicting_map)
     check("P_CORR rev1 同修订号不同内容 → 409 map_revision_conflict",
+          status == 409 and data.get("error", {}).get("code") == "map_revision_conflict",
+          f"status={status} data={data}")
+
+    # 同一修订增/删模块（即使顺序再怎么换）也必须按冲突处理，不能被换序幂等吞掉。
+    dropped_module_map = map_body(P_CORR, 1, [
+        module(BUILD_A, 0x555555554000, 0x4000, "app"),  # 少了 libc 模块
+    ])
+    status, data = call("POST", "/api/maps", dropped_module_map)
+    check("P_CORR rev1 删减模块后补发 → 409 map_revision_conflict",
+          status == 409 and data.get("error", {}).get("code") == "map_revision_conflict",
+          f"status={status} data={data}")
+    added_module_map = map_body(P_CORR, 1, [
+        module(BUILD_A, 0x555555554000, 0x4000, "app"),
+        module(BUILD_LIBC, CORR_LIBC_BASE, 0x9000, "libc.so.6"),
+        module(BUILD_B, 0x600000000000, 0x3000, "extra.ko"),  # 多一个模块
+    ])
+    status, data = call("POST", "/api/maps", added_module_map)
+    check("P_CORR rev1 新增模块后补发 → 409 map_revision_conflict",
           status == 409 and data.get("error", {}).get("code") == "map_revision_conflict",
           f"status={status} data={data}")
 
@@ -396,9 +440,10 @@ def main() -> int:
           and data["error"]["details"].get("submitted_revision") == 1,
           f"status={status} data={data}")
     status, mstale = call("GET", f"/api/maps/{P_STALE}")
+    stale_mods = {m["name"]: m for m in mstale.get("current", {}).get("modules", [])}
     check("被拒旧表未覆盖：P_STALE 当前仍是 rev2",
           mstale.get("current", {}).get("revision") == 2
-          and mstale["current"]["modules"][0]["base"] == 0x500000000000,
+          and stale_mods.get("app", {}).get("base") == 0x500000000000,
           f"body={mstale}")
 
     # 重放 P_CORR 已存在的 rev1 原始内容：幂等 duplicate，但当前版本不得回退
@@ -406,9 +451,10 @@ def main() -> int:
     check("P_CORR 历史 rev1 原样重放 → 200 duplicate（不回退当前版本）",
           status == 200 and data.get("status") == "duplicate", f"status={status} data={data}")
     status, mcorr = call("GET", f"/api/maps/{P_CORR}")
+    corr_mods = {m["name"]: m for m in mcorr.get("current", {}).get("modules", [])}
     check("重放旧版后 P_CORR 当前仍是 rev2 更正表",
           mcorr.get("current", {}).get("revision") == 2
-          and mcorr["current"]["modules"][0]["base"] == CORR_APP_NEW_BASE, f"body={mcorr}")
+          and corr_mods.get("app", {}).get("base") == CORR_APP_NEW_BASE, f"body={mcorr}")
     status, regroups = call("GET", "/api/groups")
     g6_groups, _g6_un, _g6_sum = scope_to_run(regroups)
     g_a3 = find_group(g6_groups, EXPECTED_SIG_A)
@@ -457,6 +503,53 @@ def main() -> int:
     revs = [v["revision"] for v in data.get("history", [])]
     check("装载表历史包含 rev2、rev1（倒序）",
           status == 200 and revs == [2, 1], f"revs={revs}")
+
+    # ---------- 8. 并发查对：current 与 history 首项必须同源自洽 ----------
+    section("8. 并发查对：新版持续提交时 history 查询的 current 不落后于 history 首项")
+    p_conc = f"P-{RUN}-conc"
+    call("POST", "/api/maps", map_body(p_conc, 1, [
+        module(BUILD_A, 0x500000000000, 0x4000, "app"),
+        module(BUILD_LIBC, BASE1_LIBC, 0x29000, "libc.so.6"),
+    ]))
+    stop = threading.Event()
+    mismatch: List[Tuple[int, List[int]]] = []
+    reads = [0]
+
+    def history_reader() -> None:
+        # 值班员查对：在写事务持续提交新版期间反复拉长历史。
+        while not stop.is_set():
+            st, body = call("GET", f"/api/maps/{p_conc}?history=true")
+            reads[0] += 1
+            if st != 200:
+                continue
+            cur = body.get("current", {})
+            hist = body.get("history", [])
+            if (not hist or cur.get("revision") != hist[0].get("revision")
+                    or cur.get("payload_hash") != hist[0].get("payload_hash")):
+                mismatch.append((cur.get("revision"), [h.get("revision") for h in hist]))
+
+    reader_thread = threading.Thread(target=history_reader, daemon=True)
+    reader_thread.start()
+    last_rev = 1
+    for rev in range(2, 32):
+        # 每版 app 基址平移，制造真实的新版写入；写不应被长历史读阻塞。
+        st, _ = call("POST", "/api/maps", map_body(p_conc, rev, [
+            module(BUILD_A, 0x500000000000 + rev * 0x2000, 0x4000, "app"),
+            module(BUILD_LIBC, BASE1_LIBC, 0x29000, "libc.so.6"),
+        ]))
+        if st == 201:
+            last_rev = rev
+        time.sleep(0.002)
+    stop.set()
+    reader_thread.join(timeout=5)
+    check(f"并发 {reads[0]} 次长历史查询中 current 与 history 首项始终同源（同一已提交快照）",
+          reads[0] > 0 and not mismatch, f"mismatch={mismatch[:3]} reads={reads[0]}")
+    status, final_map = call("GET", f"/api/maps/{p_conc}?history=true")
+    final_revs = [v["revision"] for v in final_map.get("history", [])]
+    check("查长历史期间新版仍可入库：最终修订达到 31 且历史倒序完整",
+          status == 200 and final_map["current"]["revision"] == last_rev == 31
+          and final_revs == list(range(31, 0, -1)),
+          f"last_rev={last_rev} final_revs={final_revs[:5]}…")
 
     # ---------- 汇总 ----------
     total = len(checks)

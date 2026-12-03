@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__
-from .addressing import canonical_json, map_payload_hash, report_content_hash
+from .addressing import canonical_json, map_payload_hash, report_content_hash, same_map_modules
 from .db import connect, init_db
 from .errors import ApiError, ConflictError, StaleRevisionError, api_error_handler, validation_error_handler
 from .grouping import build_groups, parse_load_tables, state_fingerprint
@@ -258,20 +258,29 @@ def create_map(payload: MapCreate, conn: sqlite3.Connection = Depends(get_conn))
 
     with transaction(conn, immediate=True):
         exact = conn.execute(
-            "SELECT payload_hash FROM map_versions WHERE process_start_id = ? AND revision = ?",
+            "SELECT payload_hash, modules_json FROM map_versions "
+            "WHERE process_start_id = ? AND revision = ?",
             (payload.process_start_id, payload.revision),
         ).fetchone()
 
         if exact is not None:
-            if exact["payload_hash"] == payload_hash:
+            same_content = exact["payload_hash"] == payload_hash
+            if not same_content:
+                # 兼容修复前已落库的旧行（其 payload_hash 按模块原始顺序计算）：
+                # 同内容仅换序的补发哈希不等，按规范化后的模块内容再判定一次。
+                same_content = same_map_modules(json.loads(exact["modules_json"]), modules)
+            if same_content:
+                # 同一修订号、规范化后内容相同（含仅换序的补发）：幂等。
+                # 始终返回原来存下的 payload_hash，而不是本次提交算出的值，
+                # 保证采集器拿到的回执指纹与库中既有记录一致。
                 return JSONResponse(
                     status_code=200,
                     content={
                         "status": "duplicate",
                         "process_start_id": payload.process_start_id,
                         "revision": payload.revision,
-                        "message": "同一修订号同一内容的装载表已存在，按幂等处理",
-                        "payload_hash": payload_hash,
+                        "message": "同一修订号同一内容的装载表已存在（模块顺序差异已规范化），按幂等处理",
+                        "payload_hash": exact["payload_hash"],
                     },
                 )
             raise ConflictError(
@@ -340,29 +349,34 @@ def get_map(
     history: bool = Query(False, description="为 true 时返回该进程的全部修订版本"),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> Dict[str, Any]:
-    current_row = conn.execute(
-        """
-        SELECT * FROM map_versions
-        WHERE process_start_id = ?
-        ORDER BY revision DESC LIMIT 1
-        """,
-        (process_start_id,),
-    ).fetchone()
-    if current_row is None:
-        raise ApiError(
-            404,
-            "map_not_found",
-            f"进程启动标识 {process_start_id} 没有任何装载表",
-            {"process_start_id": process_start_id},
-        )
-
-    result: Dict[str, Any] = {"current": _map_to_public(current_row)}
-    if history:
-        rows = conn.execute(
-            "SELECT * FROM map_versions WHERE process_start_id = ? ORDER BY revision DESC",
+    # current 与 history 必须取自同一份已提交状态：两条查询放进同一个只读
+    # 快照事务（SQLite WAL 快照隔离）。否则两条 autocommit 语句之间若有新版
+    # 提交，会出现 current 落后于 history 首项的“拼接视图”。
+    # 读事务不持有写锁，查长历史期间写事务仍可正常提交（下一快照可见）。
+    with transaction(conn, immediate=False):
+        current_row = conn.execute(
+            """
+            SELECT * FROM map_versions
+            WHERE process_start_id = ?
+            ORDER BY revision DESC LIMIT 1
+            """,
             (process_start_id,),
-        ).fetchall()
-        result["history"] = [_map_to_public(r) for r in rows]
+        ).fetchone()
+        if current_row is None:
+            raise ApiError(
+                404,
+                "map_not_found",
+                f"进程启动标识 {process_start_id} 没有任何装载表",
+                {"process_start_id": process_start_id},
+            )
+
+        result: Dict[str, Any] = {"current": _map_to_public(current_row)}
+        if history:
+            rows = conn.execute(
+                "SELECT * FROM map_versions WHERE process_start_id = ? ORDER BY revision DESC",
+                (process_start_id,),
+            ).fetchall()
+            result["history"] = [_map_to_public(r) for r in rows]
     return result
 
 
